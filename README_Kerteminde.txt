@@ -64,3 +64,10 @@ date-shifted Byvejr fixture and simulated Slipshavn II temperature. Mac adaptati
 in Linux. Actual macOS build, Finder launch, clipboard and live API calls
 require a Mac test before distribution.
 A dated dmi_diagnostics.json records public data and errors.
+
+Version 2.7: Windows clipboard uses explicit UTF-16LE with BOM. Earlier
+Byvejr hours are cached locally per calendar day; later runs use the newest
+available forecast for each hour, reporting cached forecast timestamps.
+No retrospective weather is invented if no earlier cache exists. Existing
+output files are preserved by adding time suffixes to repeat-run filenames.
+These changes have not been tested on actual Windows or macOS hardware.

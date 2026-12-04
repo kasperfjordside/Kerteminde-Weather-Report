@@ -134,6 +134,8 @@ import gzip
 import zlib
 import sys
 import subprocess
+import os
+import tempfile
 import ssl
 import certifi
 from statistics import mean
@@ -152,7 +154,7 @@ def get_json(url):
     # Bundled CA certificates on macOS, where Python's system CA path may be absent.
     context = ssl.create_default_context()
     context.load_verify_locations(cafile=certifi.where())
-    with urlopen(Request(url,headers={'Accept':'application/json, application/geo+json','User-Agent':'KertemindeWeatherReport/2.6','Accept-Encoding':'gzip, deflate'}),timeout=25,context=context) as response:
+    with urlopen(Request(url,headers={'Accept':'application/json, application/geo+json','User-Agent':'KertemindeWeatherReport/2.7','Accept-Encoding':'gzip, deflate'}),timeout=25,context=context) as response:
         data=response.read()
         if response.headers.get('Content-Encoding')=='gzip': data=gzip.decompress(data)
         elif response.headers.get('Content-Encoding')=='deflate': data=zlib.decompress(data)
@@ -270,12 +272,70 @@ BYVEJR_SYMBOLS.update({k+100:v for k,v in tuple(BYVEJR_SYMBOLS.items())})
 # icon legend does not list these, so record their use in diagnostics.
 THUNDER_CODES = {95, 96, 97, 99, 195, 196, 197, 199}
 
-def byvejr_summary(raw, now):
+def byvejr_cache_path(now):
+    if sys.platform == 'win32':
+        base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+    elif sys.platform == 'darwin':
+        base = Path.home() / 'Library' / 'Application Support'
+    else:
+        base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    return base / 'KertemindeWeatherReport' / f'byvejr_{now:%Y-%m-%d}.json'
+
+
+def byvejr_update(raw, now):
     if not isinstance(raw,dict) or str(raw.get('id'))!='2618944' or raw.get('city')!='Kerteminde' or raw.get('timezone')!='Europe/Copenhagen':
         raise ValueError('Unexpected Byvejr location or timezone')
     updated=dt.datetime.strptime(str(raw['lastupdate']), '%Y%m%d%H%M%S').replace(tzinfo=TZ)
     if not dt.timedelta(minutes=-10)<=now-updated<=dt.timedelta(hours=6):
         raise ValueError(f'Byvejr update stale or future-dated: {updated.isoformat()}')
+    return updated
+
+
+def merge_byvejr_cache(raw, now, path):
+    """Keep earlier forecasts for the same local date only; current data wins."""
+    updated = byvejr_update(raw, now)
+    def valid_hour(r):
+        t = parse_time(r['localTimeIso'])
+        if t.date()==now.date() and 8<=t.hour<=16 and not t.minute and not t.second:
+            return t.hour
+    old = {}
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        if saved.get('city_id')=='2618944' and saved.get('date')==now.date().isoformat():
+            for entry in saved['entries']:
+                h=valid_hour(entry['row']); stamp=parse_time(entry['updated'])
+                if h is not None and stamp<=now+dt.timedelta(minutes=10) and stamp.date()<=now.date():
+                    old[h]=entry
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        old={}
+    current = {}
+    for r in raw['timeserie']:
+        h=valid_hour(r)
+        if h is None: continue
+        if h in current: raise ValueError(f'Duplicate Byvejr hour {h}')
+        current[h]={'row':r,'updated':updated.isoformat()}
+    merged=dict(old)
+    merged.update(current)
+    cached_hours=sorted(set(old)-set(current))
+    note=''
+    if cached_hours:
+        note='Earlier saved Byvejr forecasts (not observations): '+', '.join(f'{h:02d}:00 (update {parse_time(old[h]["updated"]):%H:%M %Z})' for h in cached_hours)+'. '
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,delete=False) as f:
+            tmp=Path(f.name)
+            json.dump({'city_id':'2618944','date':now.date().isoformat(),'entries':[merged[h] for h in sorted(merged)]},f,ensure_ascii=False)
+        try: tmp.replace(path)
+        finally: tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        note+=f'Local Byvejr cache could not be saved: {exc}. '
+    for h in cached_hours:
+        DIAGNOSTICS.append({'source':'DMI Byvejr cache','hour':h,'original_forecast_update':old[h]['updated']})
+    return dict(raw,timeserie=[merged[h]['row'] for h in sorted(merged)]),note
+
+
+def byvejr_summary(raw, now):
+    updated=byvejr_update(raw,now)
     rows={}; notes=[]
     for r in raw['timeserie']:
         t=parse_time(r['localTimeIso'])
@@ -314,7 +374,11 @@ def fetch_weather(now,sample_dir):
     vals=[None]*6; notes=[]
     try:
         raw=json.loads((sample_dir/'dmi_byvejr.json').read_text(encoding='utf-8-sig')) if sample_dir else get_json(BYVEJR)
+        cache_note=''
+        if not sample_dir:
+            raw,cache_note=merge_byvejr_cache(raw,now,byvejr_cache_path(now))
         vals,note=byvejr_summary(raw,now)
+        note+=cache_note
         notes.append(('TEST: saved Byvejr data. ' if sample_dir else '')+note)
     except Exception as exc:
         notes.append(f'DMI Byvejr unavailable: {exc}')
@@ -387,8 +451,9 @@ def copy_excel_row(row):
         return
     if sys.platform!='win32': raise RuntimeError('Automatic clipboard supported on macOS and Windows only')
     import os
+    # Explicit UTF-16LE BOM prevents clip.exe guessing ASCII bytes as UTF-16.
     clip=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'clip.exe'
-    subprocess.run([str(clip)],input=row.encode('ascii'),check=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    subprocess.run([str(clip)],input=b'\xff\xfe'+row.encode('utf-16-le'),check=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
 
 def main():
     parser=argparse.ArgumentParser(description='Kerteminde daily water level and weather report. No messages are sent.')
@@ -454,6 +519,15 @@ def main():
         print('Data source: DMI, adapted and aggregated. https://www.dmi.dk/frie-data')
         print('Weather: '+BYVEJR+' ; water temperature: https://www.dmi.dk/friedata/dokumentation/apis/oceanographic-observation-and-tidewater-api')
     stem=now.strftime('%Y-%m-%d')+('_TEST' if args.sample_dir else '')
+    suffixes=('waterlevel_report.txt','waterlevel_graph.png','weather.csv','weather_excel_row.txt','dmi_diagnostics.json')
+    if any((output/f'{stem}_{suffix}').exists() for suffix in suffixes):
+        base_stem=stem+'_'+now.strftime('%H%M%S')
+        stem=base_stem
+        counter=2
+        while any((output/f'{stem}_{suffix}').exists() for suffix in suffixes):
+            stem=f'{base_stem}_{counter}'
+            counter+=1
+        print('Existing report preserved; new files use a time suffix.')
     report_path=output/f'{stem}_waterlevel_report.txt'
     graph_path=output/f'{stem}_waterlevel_graph.png'
     csv_path=output/f'{stem}_weather.csv'
