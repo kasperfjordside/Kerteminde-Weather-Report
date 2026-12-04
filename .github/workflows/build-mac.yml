@@ -1,0 +1,46 @@
+name: Build Kerteminde macOS v2.6
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -c 'import tkinter, platform; print(tkinter.TkVersion, platform.machine())'
+          python -m pip install -r requirements.txt 'pyinstaller>=6.10,<7'
+      - name: Build app
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed \
+            --target-arch "$ARCH" --name Kerteminde_Weather_Report \
+            --osx-bundle-identifier dk.kerteminde.weatherreport \
+            --collect-data tzdata --collect-data certifi \
+            --hidden-import matplotlib.backends.backend_agg Portable_launcher.py
+          APP="dist/Kerteminde_Weather_Report.app"
+          test -d "$APP"
+          "$APP/Contents/MacOS/Kerteminde_Weather_Report" --help
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/Kerteminde_Weather_Report_macOS_${ARCH}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kerteminde_macOS_${{ matrix.arch }}
+          path: dist/Kerteminde_Weather_Report_macOS_${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 7
